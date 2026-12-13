@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77", "setuptools_scm>=8"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "slob"
+dynamic = ["version"]
+description = "Read-only compressed data store"
+readme = { file = "README.org", content-type = "text/plain" }
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
+authors = [{ name = "Igor Tkach", email = "itkach@gmail.com" }]
+requires-python = ">=3.11"
+dependencies = ["PyICU>=1.5"]
+
+[project.urls]
+Homepage = "https://github.com/itkach/slob"
+
+[project.scripts]
+slob = "slob:main"
+
+[tool.setuptools]
+py-modules = ["slob"]
+
+# The version comes from the git tag, see
+# https://setuptools-scm.readthedocs.io/
+[tool.setuptools_scm]
