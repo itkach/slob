@@ -87,7 +87,9 @@ def init_compressions():
         except ImportError:
             warnings.warn("%s is not available" % name)
         else:
-            compressions[name] = Compression(lambda x: m.compress(x, 9), m.decompress)
+            compressions[name] = Compression(
+                lambda x, m=m: m.compress(x, 9), m.decompress
+            )
 
     try:
         import lzma
@@ -1909,6 +1911,17 @@ class TestTooLongText(unittest.TestCase):
             self.assertFalse("g" in d)
 
         self.assertRaises(ValueError, set_tag_value, self.path, "t1", "ы" * 128)
+
+
+class TestCompressions(unittest.TestCase):
+
+    def test_compressed_by_named_module(self):
+        data = b"hello " * 100
+        for name in ("bz2", "zlib"):
+            with self.subTest(name):
+                module = __import__(name)
+                compressed = COMPRESSIONS[name].compress(data)
+                self.assertEqual(module.decompress(compressed), data)
 
 
 class TestParallelCompression(unittest.TestCase):
