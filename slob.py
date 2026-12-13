@@ -5,11 +5,13 @@ import collections
 import encodings
 import functools
 import io
+import itertools
 import os
 import pickle
 import random
 import sys
 import tempfile
+import threading
 import unicodedata
 import unittest
 import warnings
@@ -19,6 +21,7 @@ from bisect import bisect_left
 from builtins import open as fopen
 from collections import namedtuple
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from functools import lru_cache
 from struct import pack, unpack, calcsize
@@ -655,18 +658,13 @@ class BinMemWriter:
     def __len__(self):
         return len(self.item_dir)
 
-    def finalize(self, fout: "output file", compress: "function"):
-        count = len(self)
-        fout.write(pack(U_INT, count))
-        for content_type_id in self.content_type_ids:
-            fout.write(pack(U_CHAR, content_type_id))
-        content = b"".join(self.item_dir + self.items)
-        compressed = compress(content)
-        fout.write(pack(U_INT, len(compressed)))
-        fout.write(compressed)
-        self.content_type_ids.clear()
-        self.item_dir.clear()
-        self.items.clear()
+    def parts(self):
+        """Returns (header, content): header is the item count and content type
+        ids; content is the item directory and the items, to be compressed."""
+        header = pack(U_INT, len(self)) + b"".join(
+            pack(U_CHAR, content_type_id) for content_type_id in self.content_type_ids
+        )
+        return header, b"".join(self.item_dir + self.items)
 
 
 class ItemList(Sequence):
@@ -837,7 +835,10 @@ class Writer(object):
         min_bin_size=512 * 1024,
         max_redirects=5,
         observer=None,
+        compress_threads=None,
     ):
+        """compress_threads is how many bins are compressed at a time, on
+        threads of their own; by default, as many as there are CPUs."""
         self.filename = filename
         self.observer = observer
         if os.path.exists(self.filename):
@@ -881,6 +882,21 @@ class Writer(object):
             self.compress = COMPRESSIONS[compression].compress
 
         self.compression = compression
+
+        # The compressors' C code lets other threads run, so bins compress in
+        # parallel; they are written in order as they finish, and add waits for
+        # the oldest when too many are pending
+        if compress_threads is None:
+            compress_threads = os.cpu_count() or 1
+        self._compressor = (
+            ThreadPoolExecutor(compress_threads, thread_name_prefix="slob-compress")
+            if compression and compress_threads > 1
+            else None
+        )
+        self._max_pending_bins = 2 * compress_threads
+        self._pending_bins = collections.deque()
+        self._pending_size = 0
+
         self.content_types = {}
 
         self.min_bin_size = min_bin_size
@@ -989,9 +1005,44 @@ class Writer(object):
             self.observer(WriterEvent(name, data))
 
     def _write_current_bin(self):
-        self.f_store_positions.write_long(self.f_store.tell())
-        self.current_bin.finalize(self.f_store, self.compress)
+        header, content = self.current_bin.parts()
         self.current_bin = None
+        if self._compressor is None:
+            self._write_bin(header, self.compress(content))
+            return
+        size = len(header) + U_INT_SIZE + len(content)
+        compressed = self._compressor.submit(self.compress, content)
+        self._pending_bins.append((header, compressed, size))
+        self._pending_size += size
+        while self._pending_bins and (
+            self._pending_bins[0][1].done()
+            or len(self._pending_bins) > self._max_pending_bins
+        ):
+            self._write_oldest_pending_bin()
+
+    def _write_oldest_pending_bin(self):
+        header, compressed, size = self._pending_bins.popleft()
+        self._pending_size -= size
+        self._write_bin(header, compressed.result())
+
+    def _write_bin(self, header, compressed):
+        self.f_store_positions.write_long(self.f_store.tell())
+        self.f_store.write(header)
+        self.f_store.write(pack(U_INT, len(compressed)))
+        self.f_store.write(compressed)
+
+    def _discard(self):
+        """Closes the temporary files and removes the work directory"""
+        if self.max_redirects:
+            self.f_aliases._discard()
+        for f in (
+            self.f_ref_positions,
+            self.f_refs,
+            self.f_store_positions,
+            self.f_store,
+        ):
+            f.close()
+        self.tmpdir.cleanup()
 
     def _write_ref(self, key, bin_index, item_index, fragment=""):
         self.f_ref_positions.write_long(self.f_refs.tell())
@@ -1097,8 +1148,17 @@ class Writer(object):
 
     def finalize(self):
         self._fire_event("begin_finalize")
-        if not self.current_bin is None:
-            self._write_current_bin()
+        try:
+            if not self.current_bin is None:
+                self._write_current_bin()
+            while self._pending_bins:
+                self._write_oldest_pending_bin()
+        except BaseException:
+            self._discard()
+            raise
+        finally:
+            if self._compressor:
+                self._compressor.shutdown(cancel_futures=True)
 
         self._sort()
         if self.max_redirects:
@@ -1227,7 +1287,9 @@ class Writer(object):
             self.f_store_positions,
             self.f_store,
         )
-        return sum(f.tell() for f in files)
+        # Bins still being compressed count at their uncompressed size, so
+        # that a size limit isn't overshot
+        return sum(f.tell() for f in files) + self._pending_size
 
     def __enter__(self):
         return self
@@ -1849,6 +1911,101 @@ class TestTooLongText(unittest.TestCase):
         self.assertRaises(ValueError, set_tag_value, self.path, "t1", "ы" * 128)
 
 
+class TestParallelCompression(unittest.TestCase):
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory(prefix="test")
+        rnd = random.Random(1)
+        words = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta"]
+        self.blobs = [
+            " ".join(rnd.choice(words) for _ in range(rnd.randint(10, 2000))).encode()
+            for _ in range(300)
+        ]
+
+    def tearDown(self):
+        COMPRESSIONS.pop("gated", None)
+        COMPRESSIONS.pop("failing", None)
+        self.tmpdir.cleanup()
+
+    def write(self, name, compress_threads, compression="lzma2"):
+        path = os.path.join(self.tmpdir.name, name)
+        w = create(
+            path,
+            compression=compression,
+            min_bin_size=4 * 1024,
+            compress_threads=compress_threads,
+        )
+        w.tag("created.at", "")
+        for i, blob in enumerate(self.blobs):
+            w.add(blob, "key%03d" % i, content_type=MIME_TEXT)
+        return path, w
+
+    def test_same_as_one_thread(self):
+        files = []
+        for threads in (1, 4):
+            path, w = self.write("%d.slob" % threads, threads)
+            self.assertGreater(w.bin_count, 20, "too few bins to test")
+            w.finalize()
+            with fopen(path, "rb") as f:
+                data = f.read()
+            # Leaves out the random UUID that follows the magic bytes
+            files.append(data[: len(MAGIC)] + data[len(MAGIC) + 16 :])
+        self.assertEqual(files[0], files[1])
+
+    def test_written_in_order(self):
+        first_bin = threading.Event()
+        calls = itertools.count()
+
+        # A stand-in compression whose first bin finishes last; the pool starts
+        # bins in the order they are submitted
+        def compress(content):
+            if next(calls) == 0:
+                first_bin.wait(10)
+            return content[::-1]
+
+        COMPRESSIONS["gated"] = Compression(compress, lambda c: c[::-1])
+        # No more bins than may be pending, or add waits for the first one
+        self.blobs = self.blobs[:6]
+        path, w = self.write("gated.slob", 4, compression="gated")
+        pending = list(w._pending_bins)
+        self.assertGreater(len(pending), 1)
+        for _, compressed, _ in pending[1:]:
+            compressed.result(10)
+        self.assertEqual(w.f_store.tell(), 0)
+        self.assertEqual(
+            w.size_data(),
+            sum(f.tell() for f in (w.f_ref_positions, w.f_refs, w.f_store_positions))
+            + sum(size for _, _, size in pending),
+        )
+        first_bin.set()
+        w.finalize()
+        with open(path) as r:
+            for i, blob in enumerate(self.blobs):
+                (found,) = r.as_dict()["key%03d" % i]
+                self.assertEqual(found.content, blob)
+
+    def test_compression_error_in_finalize(self):
+        finalizing = threading.Event()
+
+        # The last bin, which finalize compresses and waits for, fails
+        def compress(content):
+            if finalizing.is_set():
+                raise ValueError("can't compress")
+            return content
+
+        COMPRESSIONS["failing"] = Compression(compress, lambda c: c)
+        path, w = self.write("failing.slob", 4, compression="failing")
+        w.add(b"x", "last", content_type=MIME_TEXT)
+        self.assertIsNotNone(w.current_bin)
+        finalizing.set()
+        with self.assertRaises(ValueError):
+            w.finalize()
+        self.assertFalse(
+            [t for t in threading.enumerate() if t.name.startswith("slob-compress")]
+        )
+        self.assertFalse(os.path.exists(w.tmpdir.name))
+
+
 class TestEditTag(unittest.TestCase):
 
     def setUp(self):
@@ -2052,6 +2209,7 @@ def _cli_convert(args):
         )
         min_bin_size = 1024 * args.min_bin_size
         split = 1024 * 1024 * args.split
+        compress_threads = args.compress_threads
 
         print("Mapping blobs to keys...")
         blob_to_refs = [
@@ -2084,6 +2242,7 @@ def _cli_convert(args):
                 encoding=encoding,
                 compression=compression,
                 min_bin_size=min_bin_size,
+                compress_threads=compress_threads,
             )
             for name, value in s.tags.items():
                 if not name in w.tags:
@@ -2251,6 +2410,12 @@ def _arg_parser():
             "Default: %(default)s"
         ),
         default=384,
+    )
+
+    parser_convert.add_argument(
+        "--compress-threads",
+        type=int,
+        help="How many bins to compress at a time. Default: as many as there are CPUs",
     )
 
     parser_convert.add_argument(
